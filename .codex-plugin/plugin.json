@@ -1,6 +1,6 @@
 {
   "name": "browser-harness-js",
-  "version": "0.10.2",
+  "version": "0.22.0",
   "description": "Drive any Chromium-based browser via the DevTools Protocol from JavaScript.",
   "author": {
     "name": "monotykamary",

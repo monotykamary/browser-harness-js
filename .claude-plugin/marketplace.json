@@ -7,12 +7,12 @@
   },
   "metadata": {
     "description": "browser-harness-js — the thinnest possible bridge from the LLM to Chrome",
-    "version": "0.9.1"
+    "version": "0.22.0"
   },
   "plugins": [
     {
       "name": "browser-harness-js",
-      "version": "0.9.1",
+      "version": "0.22.0",
       "description": "Drive any Chromium browser via CDP from JavaScript — 56 domains, 652 typed methods, plus recipe skills for search, finance, maps, downloads.",
       "source": "./",
       "strict": false,

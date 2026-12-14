@@ -61,7 +61,14 @@ customElements.define('sealed-signin',class extends HTMLElement{constructor(){su
 </body>`;
 const routes: Record<string, () => string> = { '/child': () => '<title>Child</title><button>Child button</button>', '/shapes': shapes, '/unseen': unseen, '/large': large, '/ads': ads, '/login': login, '/typing': typing };
 before(async () => {
-  server=createServer((req,res)=>{res.setHeader('Content-Type','text/html');res.end((routes[req.url ?? ''] ?? html)());});
+  server=createServer((req,res)=>{
+    if (req.url?.startsWith('/missing?')) { res.writeHead(404); res.end(); return; }
+    if (req.url?.startsWith('/items?')) {
+      res.setHeader('Content-Type','application/json');
+      res.end(JSON.stringify({items:[{name:new URL(req.url,'http://localhost').searchParams.get('q'), extra:true}]}));
+      return;
+    }
+    res.setHeader('Content-Type','text/html');res.end((routes[req.url ?? ''] ?? html)());});
   await new Promise<void>(r=>server.listen(0,'127.0.0.1',r));
   const httpPort=(server.address() as {port:number}).port;
   origin=`http://127.0.0.1:${httpPort}`;crossOrigin=`http://localhost:${httpPort}`;
@@ -74,7 +81,25 @@ before(async () => {
   port=Number(readFileSync(file,'utf8').split('\n')[0]);
 });
 after(async()=>{
-  if(chrome&&chrome.exitCode===null){const exited=new Promise(r=>chrome!.once('exit',r));chrome.kill();await exited;}
+  // Let Chromium flush its profile before removing it. A SIGTERM can leave
+  // child processes writing to Default during cleanup on Linux.
+  if (chrome && chrome.exitCode === null && chrome.signalCode === null) {
+    const process = chrome;
+    const exited = new Promise(resolve => process.once('exit',resolve));
+    const timer = setTimeout(() => process.kill(),5000);
+    const browser = new Browser();
+    try {
+      if (!port) throw Error('No debug port');
+      await browser.connect({port});
+      await browser.session._call('Browser.close',{});
+    } catch {
+      // Chromium may close the socket before acknowledging Browser.close.
+    } finally {
+      browser.disconnect();
+      await exited;
+      clearTimeout(timer);
+    }
+  }
   await new Promise<void>(r=>server.close(()=>r()));
   if(profile)rmSync(profile,{recursive:true,force:true,maxRetries:5,retryDelay:100});
 });
@@ -299,5 +324,112 @@ test('a page with nothing out of sight gets no such notes',async t=>{
       assert.ok(!tree.includes('not visible to a person'),`${path}: ${tree.slice(-600)}`);
       assert.ok(!tree.includes('the screen cuts off'),`${path}: ${tree.slice(-600)}`);
     }finally{await p.close();}
+  }
+});
+
+routes['/extract'] = () => `<title>Catalogue</title><body>
+<nav>Home</nav><article><h2>Books</h2><a href="/book">View</a></article>
+<form><label>City<input id="city" required></label><input type=password value="hidden-pass">
+<select><option>First</option></select><button>Send</button></form>
+<script type="application/ld+json">{"title":"Books"}</script>`;
+
+test('isolated extraction, scoped queries, ordered parallel reads and diagnostics',async t=>{
+  if(!port)return t.skip('Chrome not installed');
+  const p=await open([origin],'/extract');
+  try {
+    const page=p.page;
+    assert.doesNotMatch((await page.read()).text,/Home|hidden-pass/);
+    assert.match((await page.read({nav:true})).text,/Home/);
+    assert.equal((await page.read({maxChars:2})).truncated,true);
+    assert.deepEqual(await page.query('article',{name:'h2',url:'a@href',missing:'p'}),[{name:'Books',url:origin+'/book',missing:null}]);
+    assert.deepEqual(await page.data(),[{title:'Books'}]);
+    assert.deepEqual(await page.links(),[{text:'View',url:origin+'/book'}]);
+    const fields=await page.form();
+    assert.equal(fields[0]?.label,'City');
+    assert.ok(fields[0]?.invalid && fields[0]?.required && fields[3]?.submit);
+    assert.doesNotMatch(JSON.stringify(fields),/hidden-pass/);
+    assert.equal((await page.styles('article',['display'])).display,'block');
+    assert.ok((await page.performance()).navigation);
+    const before=(await p.browser.tabs()).length;
+    const result=await p.browser.readUrls([origin+'/extract',crossOrigin,origin+'/extract'],
+      {allowedOrigins:[origin],selector:'article',deduplicate:true,concurrency:2});
+    assert.match(JSON.stringify(result[0]),/Books/);
+    assert.match(JSON.stringify(result[1]),/origin_denied/);
+    assert.equal((result[2] as any).text,'');
+    // Target.closeTarget acknowledges the request before target destruction.
+    for (let i=0;i<50 && (await p.browser.tabs()).length>before;i++) {
+      await new Promise(resolve=>setTimeout(resolve,20));
+    }
+    assert.equal((await p.browser.tabs()).length,before);
+    assert.equal((await page.locator('#missing').click()).code,'locator_mismatch');
+    await page.cdp('Page.navigate',{url:crossOrigin+'/extract'});
+    await new Promise(resolve=>setTimeout(resolve,300));
+    await assert.rejects(page.read(),/origin_denied/);
+  } finally { await p.close(); }
+});
+
+test('recorded locator steps require approval, never save payloads and only heal a missing selector',async t=>{
+  if(!port)return t.skip('Chrome not installed');
+  const p=await open([origin],'/extract');
+  const dir=mkdtempSync(join(tmpdir(),'bhj-site-'));
+  const old=process.env.BHJ_SITE_DIR;
+  process.env.BHJ_SITE_DIR=dir;
+  try {
+    const page=p.page;
+    await page.site({append:'Local note'});
+    await page.recordActions({consent:true});
+    assert.equal((await page.locator('#city').fill('never-save')).verified,true);
+    const flow=await page.stopActions();
+    assert.ok(flow);
+    assert.doesNotMatch(JSON.stringify(flow),/never-save/);
+    await page.saveActions('fill',flow);
+    assert.deepEqual(await page.site(),{origin,notes:'Local note',flows:['fill']});
+    await assert.rejects(page.replay('fill',{}, {confirm:true}),/invalid_params/);
+    await page.cdp('Runtime.evaluate',{expression:"document.querySelector('#city').id='new'"});
+    assert.equal((await page.replay('fill',{step1:'Paris'},{confirm:true}))[0]?.status,'blocked');
+    const result=await page.replay('fill',{step1:'Paris'},{confirm:true,heal:true});
+    assert.ok(result[0]?.healed && result[0]?.verified,JSON.stringify(result));
+    await page.cdp('Runtime.evaluate',{expression:"document.querySelector('#new').setAttribute('aria-label','Other')"});
+    flow.steps[0]!.selector='#new';
+    await page.saveActions('fill',flow,true);
+    assert.equal((await page.replay('fill',{step1:'Lyon'},{confirm:true,heal:true}))[0]?.reason,'flow_target_changed');
+  } finally {
+    if(old===undefined)delete process.env.BHJ_SITE_DIR;else process.env.BHJ_SITE_DIR=old;
+    rmSync(dir,{recursive:true,force:true});
+    await p.close();
+  }
+});
+
+test('first-party GET to fixture and parameterized extraction',async t=>{
+  if(!port)return t.skip('Chrome not installed');
+  const p=await open([origin],'/extract');
+  const dir=mkdtempSync(join(tmpdir(),'bhj-flow-'));
+  const old=process.env.BHJ_SITE_DIR;
+  process.env.BHJ_SITE_DIR=dir;
+  try {
+    const page=p.page;
+    await page.watchRequests();
+    await page.cdp('Runtime.evaluate',{expression:"fetch('/items?q=books').then(r=>r.json())",awaitPromise:true});
+    const requests=await page.requestsSeen();
+    assert.equal(requests[0]?.path,'/items');
+    assert.doesNotMatch(JSON.stringify(requests),/books/);
+    const fixture=join(dir,'offline');
+    await page.saveRequest('items',requests[0]!.id,{list:['items'],fields:['name'],fixture});
+    await page.watchErrors();
+    await page.cdp('Runtime.evaluate',{expression:"fetch('/missing?q=private').then(r=>r.text())",awaitPromise:true});
+    assert.deepEqual(await page.errors(),[{type:'Network.responseReceived',detail:'404 /missing'}]);
+    assert.deepEqual(await page.errors(),[]);
+    await page.stopWatching();
+    assert.deepEqual(await page.runFlow('items',{q:'tea & coffee'},{confirm:true}),[{name:'tea & coffee'}]);
+    const { execFileSync }=await import('node:child_process');
+    const env = { ...process.env };
+    delete env.NODE_TEST_CONTEXT;
+    const report=execFileSync(process.execPath,['--test','--test-reporter=tap','extract.test.mjs'],
+      {cwd:fixture,env,encoding:'utf8'});
+    assert.match(report,/# pass 1/);
+  } finally {
+    if(old===undefined)delete process.env.BHJ_SITE_DIR;else process.env.BHJ_SITE_DIR=old;
+    rmSync(dir,{recursive:true,force:true});
+    await p.close();
   }
 });

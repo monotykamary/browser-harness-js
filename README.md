@@ -19,6 +19,25 @@ const result = await page.getByRole('button', { name: 'Save' }).click({
 Raw CDP remains an explicit advanced path: one persistent connection, 56 domains,
 652 typed wrappers. If Chrome can do it, you can still call the protocol directly.
 
+## Extract data and reuse work
+
+After opening a scoped page, use the same attachment to read text, extract
+rows, or inspect a form.
+
+```js
+const article = await page.read({ selector: 'article' });
+const rows = await page.query('.card', { title: 'h2', url: 'a@href' });
+const fields = await page.form();
+const results = await browser.readUrls(urls, {
+  allowedOrigins: ['https://example.com'], concurrency: 4, deduplicate: true
+});
+```
+
+[Extraction and flows](skills/cdp/interaction-skills/extraction-flows.md)
+covers saving a first-party JSON lookup, generating an offline Node test,
+exporting a portable skill, recording guarded locator steps and inspecting
+performance and errors. Site notes and flows stay on the daemon host.
+
 ## Installation
 
 ```bash
@@ -152,6 +171,7 @@ This repo contains nine skills installable via `npx skills add`:
 - `skills/cdp/sdk/session.ts` — the `Session` class: transport, pinned reconnect, generation, target routing, events, call observation
 - `skills/cdp/sdk/interaction.ts` — model-neutral `InteractionController`, explicit-scope guarded observation/action/wait
 - `skills/cdp/sdk/interaction.test.ts` — injected session/DOM guard fixtures (no live browser)
+- `skills/cdp/sdk/extraction.ts` and `flows.ts` provide DOM extraction, site storage, replay definitions and offline fixtures.
 - `skills/cdp/sdk/extension-hub.ts` / `ws-server.ts` — inbound `/extension` WebSocket and connect() preference
 - `skills/cdp/sdk/chrome.ts` — `ext.*` helpers for Chrome tab/window/group commands (extension transport)
 - `skills/cdp/sdk/recording.ts` — consent, pinned rrweb fetch/cache, injection, local replay server

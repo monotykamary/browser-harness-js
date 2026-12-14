@@ -1,3 +1,6 @@
+import * as flows from './flows.ts';
+import { extract, type Field, type Fields, type ReadOptions, type ReadResult } from './extraction.ts';
+type ListOptions = CallOptions & { selector?: string; limit?: number };
 import { randomBytes, randomUUID } from 'node:crypto';
 import type { Session } from './session.ts';
 import { InteractionController, type InteractionAction, type InteractionObservation, type InteractionReceipt, type InteractionInput } from './interaction.ts';
@@ -17,6 +20,8 @@ export type ActionOptions = CallOptions & { verify?: (snapshot: PageSnapshot) =>
 export type ActionResult = InteractionReceipt & {
   /** null means no goal predicate/read-back was established. Dispatch is not success. */
   verified: boolean | null;
+  code?: string;
+  remedy?: string;
   snapshot?: PageSnapshot;
   observation?: InteractionObservation;
   verificationError?: string;
@@ -34,6 +39,19 @@ const message = (error: unknown) => error instanceof Error ? error.message : Str
 const refusal = (seen: InteractionObservation) => 'not_interactable_or_unsupported' +
   (seen.truncated ? ': observation truncated' : seen.refusal ? `: ${seen.refusal}` : '');
 const frameKey = (frame: any) => JSON.stringify([frame.id, frame.loaderId, frame.url]);
+
+function diagnose(result: ActionResult): ActionResult {
+  if (result.status === 'outcome_unknown') return { ...result, code:'outcome_unknown', remedy:'Inspect the outcome before any further action.' };
+  const reason = result.reason ?? '';
+  if (result.status === 'executed') {
+    if (result.verified !== false && !result.verificationError) return result;
+    return { ...result, code:'verification_failed', remedy:'Read the resulting state before proceeding.' };
+  }
+  if (reason.includes('origin_denied')) return { ...result, code:'origin_denied', remedy:'Stop and check the authorized origins.' };
+  if (result.status === 'stale') return { ...result, code:'stale', remedy:'Take a new page.snapshot() and reconsider the target.' };
+  if (reason.includes('Strict locator:')) return { ...result, code:'locator_mismatch', remedy:'Inspect page.snapshot() and choose one unique match.' };
+  return { ...result, code:'blocked', remedy:'Inspect page.snapshot() and the refusal reason. Do not bypass the guard.' };
+}
 
 /** Scope-bound page. No method reads or changes Session's mutable active-target pointer. */
 export class Page {
@@ -81,6 +99,10 @@ export class Page {
         return;
       }
       if (sid !== this.scope.sessionId && ![...this.childSessions.values()].includes(sid ?? '')) return;
+      if (sid === this.scope.sessionId) {
+        this.requests?.event(method,data);
+        this.debugEvent(method,data);
+      }
       if (invalidations.has(method)) this.invalidate();
       if (method === 'Page.javascriptDialogOpening') this.dialog = { type: String(data.type), message: String(data.message).slice(0, 512) };
       if (method === 'Page.javascriptDialogClosed') this.dialog = undefined;
@@ -137,6 +159,236 @@ export class Page {
 
   /** Consume bounded, per-page browser events. Listening starts when this Page is constructed. */
   signals() { const result = { events: this.events.splice(0), dropped: this.droppedEvents }; this.droppedEvents = 0; return result; }
+  private requests?: flows.Requests;
+  private recording?: flows.Actions;
+  private recordingFailure?: string;
+
+  site(update?: { append: string } | { set: string }) {
+    return this.run(async s => flows.site(new URL((await this.main(s)).url).origin,update));
+  }
+
+  private debugging?: { origin: string; errors: { type: string; detail: string }[] };
+  private debugEvent(method: string, data: any) {
+    const watch = this.debugging;
+    if (!watch) return;
+    if (method === 'Page.frameNavigated' && !data.frame.parentId) {
+      try { if (new URL(data.frame.url).origin === watch.origin) return; } catch {}
+      this.debugging = undefined;
+      return;
+    }
+    let detail: string;
+    if (method === 'Runtime.exceptionThrown') {
+      const error = data.exceptionDetails;
+      try { if (new URL(error.url).origin !== watch.origin) return; } catch { return; }
+      detail = String(error.exception?.description ?? error.text);
+    } else if (method === 'Network.responseReceived' && data.response.status >= 400) {
+      try {
+        const url = new URL(data.response.url);
+        if (url.origin !== watch.origin) return;
+        detail = data.response.status + ' ' + url.pathname;
+      } catch { return; }
+    } else return;
+    if (watch.errors.length >= 64) watch.errors.shift();
+    watch.errors.push({ type:method, detail:detail.slice(0,512) });
+  }
+
+  watchErrors() {
+    return this.run(async s => {
+      const origin = new URL((await this.main(s)).url).origin;
+      await this.call('Runtime.enable',{},s);
+      await this.call('Network.enable',{},s);
+      this.debugging = { origin,errors:[] };
+    });
+  }
+
+  errors() {
+    return this.run(async s => {
+      if (this.debugging?.origin !== new URL((await this.main(s)).url).origin) throw Error('watch_errors_first');
+      return this.debugging!.errors.splice(0);
+    });
+  }
+
+  watchRequests() {
+    return this.run(async s => {
+      const origin = new URL((await this.main(s)).url).origin;
+      await this.call('Network.enable',{},s);
+      this.requests = new flows.Requests(origin);
+    });
+  }
+
+  requestsSeen() {
+    return this.run(async s => {
+      if (this.requests?.origin !== new URL((await this.main(s)).url).origin) throw Error('watch_requests_first');
+      return Array.from(this.requests!.entries, ([id,item]) => ({ id,...item }));
+    });
+  }
+
+  stopWatching() {
+    return this.run(async () => { this.requests = undefined; this.debugging = undefined; });
+  }
+
+  saveRequest(name: string, id: string, options: { list?: string[]; fields: string[]; fixture?: string; replace?: boolean }) {
+    return this.run(async s => {
+      const item = this.requests?.entries.get(id);
+      if (!item?.ready || item.origin !== new URL((await this.main(s)).url).origin) throw Error('request_unavailable');
+      const { path,origin,keys } = item;
+      const flow: flows.RequestFlow = { kind:'get', origin,path,keys,list:options.list ?? [],fields:options.fields };
+      if (!flow.fields.length) throw Error('fields_required');
+      const { body,base64Encoded } = await this.call('Network.getResponseBody',{requestId:id},s);
+      if (body.length > 3_000_000) throw Error('output_limit');
+      const data = JSON.parse(base64Encoded ? Buffer.from(body,'base64').toString() : body);
+      if (!flows.project(flow,data).length) throw Error('empty_sample');
+      if (options.fixture) flows.fixture(options.fixture,flow,data);
+      flows.save(name,flow,options.replace);
+      return flow;
+    });
+  }
+
+  showFlow(name: string) {
+    return this.run(async s => flows.load(new URL((await this.main(s)).url).origin,name));
+  }
+
+  async exportSkill(name: string, directory: string) {
+    const flow = await this.showFlow(name);
+    if (flow.kind !== 'get') throw Error('request_flow_required');
+    flows.exportSkill(directory,name,flow);
+  }
+
+  async runFlow(name: string | flows.RequestFlow, params: flows.Params, options: CallOptions & { confirm: true }) {
+    if (options?.confirm !== true) throw Error('confirmation_required');
+    return this.run(async s => {
+      const origin = new URL((await this.main(s)).url).origin;
+      const flow = typeof name === 'string' ? flows.load(origin,name) : name;
+      if (flow.kind !== 'get' || flow.origin !== origin) throw Error('wrong_flow_or_origin');
+      const url = flows.requestURL(flow,params);
+      const data = await this.isolated(s, `(async () => {
+        const response = await fetch(${JSON.stringify(url)}, {
+          mode:'same-origin', redirect:'error', credentials:'same-origin', signal: AbortSignal.timeout(8000)
+        });
+        if (!response.ok) throw Error('http_' + response.status);
+        if (!response.headers.get('content-type')?.includes('json')) throw Error('drifted');
+        const text = await response.text();
+        if (text.length > 2000000) throw Error('output_limit');
+        return JSON.parse(text);
+      })()`,origin);
+      return flows.project(flow,data);
+    },options);
+  }
+
+  recordActions(options: { consent: true }) {
+    if (options?.consent !== true) throw Error('consent_required');
+    return this.run(async s => {
+      if (this.recording) throw Error('already_recording');
+      this.recordingFailure = undefined;
+      this.recording = { kind:'actions', origin:new URL((await this.main(s)).url).origin, steps:[] };
+    });
+  }
+
+  stopActions() {
+    return this.run(async () => {
+      const recording = this.recording;
+      this.recording = undefined;
+      const failure = this.recordingFailure;
+      this.recordingFailure = undefined;
+      if (failure) throw Error(failure);
+      return recording;
+    });
+  }
+
+  saveActions(name: string, flow: flows.Actions, replace = false) {
+    return this.run(async s => {
+      if (flow.kind !== 'actions' || !flow.steps.length || flow.origin !== new URL((await this.main(s)).url).origin) throw Error('invalid_actions');
+      flows.save(name,flow,replace);
+    });
+  }
+
+  async replay(name: string, params: flows.Params, options: { confirm: true; heal?: boolean }) {
+    if (options?.confirm !== true) throw Error('confirmation_required');
+    params = structuredClone(params);
+    const flow = await this.showFlow(name);
+    if (flow.kind !== 'actions' || !flow.steps.length || flow.steps.length > 100 || this.recording) throw Error('invalid_replay');
+    for (const step of flow.steps) {
+      if (!['type','select','press','click'].includes(step.operation)) throw Error('invalid_step');
+      if (step.operation !== 'click' && (!step.param || !Object.hasOwn(params,step.param) ||
+          typeof params[step.param] !== 'string')) throw Error('invalid_params');
+    }
+    const results = [];
+    for (const step of flow.steps) {
+      const query: Query = step.selector ? { kind:'css',selector:step.selector } :
+        { kind:'role',role:step.role,options:{name:step.name,context:step.context} };
+      const expected = { origin:flow.origin,step,heal:options.heal === true,healed:false };
+      const result = await this.perform(query,step.operation,step.param ? params[step.param] : undefined,{},expected);
+      const { status, reason, verified, verificationError, code, remedy } = result;
+      results.push({ status, reason, verified, verificationError, code, remedy, healed:expected.healed });
+      if (status !== 'executed' || verified === false || verificationError) break;
+    }
+    return results;
+  }
+
+  private async main(signal: AbortSignal) {
+    const { frameTree } = await this.call('Page.getFrameTree', {}, signal);
+    const frame = frameTree?.frame;
+    if (!frame?.loaderId || !this.allowed(frame) || !/^https?:/.test(frame.url)) throw Error('origin_denied');
+    return frame;
+  }
+
+  private async isolated<T>(signal: AbortSignal, expression: string, origin?: string): Promise<T> {
+    const frame = await this.main(signal);
+    const expected = new URL(frame.url).origin;
+    if (origin && origin !== expected) throw Error('origin_denied');
+    const world = await this.call('Page.createIsolatedWorld', { frameId: frame.id, worldName: 'browser-harness-extract' }, signal);
+    if (frameKey(await this.main(signal)) !== frameKey(frame)) throw Error('stale_document');
+    const result = await this.call('Runtime.evaluate', {
+      contextId: world.executionContextId, returnByValue: true, awaitPromise: true,
+      expression: `(() => { if (location.origin !== ${JSON.stringify(expected)}) throw Error("origin_denied"); return ${expression}; })()`
+    }, signal);
+    if (result.exceptionDetails) throw Error(result.exceptionDetails.exception?.description ?? 'extraction_failed');
+    if (frameKey(await this.main(signal)) !== frameKey(frame)) throw Error('stale_document');
+    return result.result.value as T;
+  }
+
+  private extract<T>(mode: string, options: ReadOptions & { fields?: Fields; limit?: number }) {
+    const { signal, timeoutMs, ...params } = options;
+    const expression = `(${extract})(${JSON.stringify(mode)},JSON.parse(${JSON.stringify(JSON.stringify(params))}))`;
+    return this.run(s => {
+      if (params.scroll) this.invalidate();
+      return this.isolated<T>(s, expression);
+    }, { signal, timeoutMs });
+  }
+
+  read(options: ReadOptions = {}) { return this.extract<ReadResult>('read', options); }
+  links(options: ListOptions = {}) { return this.extract<{text: string; url: string}[]>('links', options); }
+  data(options: ListOptions = {}) { return this.extract<unknown[]>('data', options); }
+  form(options: ListOptions = {}) { return this.extract<Field[]>('form', options); }
+  query(selector: string, fields: Fields, options?: ListOptions): Promise<Record<string,string|null>[]>;
+  query(selector: string, fields?: undefined, options?: ListOptions): Promise<string[][]>;
+  query(selector: string, fields?: Fields, options: ListOptions = {}) {
+    return this.extract<any[]>('query', { ...options, selector, fields });
+  }
+
+  performance(options: CallOptions = {}) {
+    return this.run(s => this.isolated<{
+      navigation: Record<string, number>; resources: number; transferBytes: number; paints: Record<string,number>;
+    }>(s, `(() => {
+      const n = performance.getEntriesByType('navigation')[0];
+      const resources = performance.getEntriesByType('resource');
+      return {
+        navigation: n && { ttfb: n.responseStart - n.requestStart, domReady: n.domContentLoadedEventEnd, load: n.loadEventEnd },
+        resources: resources.length, transferBytes: resources.reduce((sum, r) => sum + r.transferSize, 0),
+        paints: Object.fromEntries(performance.getEntriesByType('paint').map(p => [p.name,p.startTime]))
+      };
+    })()`), options);
+  }
+
+  styles(selector: string, properties: string[], options: CallOptions = {}) {
+    return this.run(s => this.isolated<Record<string,string>>(s, `(() => {
+      const elements = document.querySelectorAll(${JSON.stringify(selector)});
+      if (elements.length !== 1) throw Error('expected_one_element');
+      const style = getComputedStyle(elements[0]);
+      return Object.fromEntries(${JSON.stringify(properties)}.map(key => [key,style.getPropertyValue(key)]));
+    })()`), options);
+  }
+
   async info(options: CallOptions = {}): Promise<Record<string, unknown>> {
     return this.run(async signal => {
       await this.framesInternal(signal);
@@ -268,10 +520,10 @@ export class Page {
     return this.run(signal => this.snapshotInternal(copy, signal), copy);
   }
   private async snapshotInternal(options: SnapshotOptions, signal: AbortSignal): Promise<PageSnapshot> {
-    return (await this.read(options, signal)).snapshot;
+    return (await this.readSnapshot(options, signal)).snapshot;
   }
   /** A snapshot plus whether its rendered tree itself was cut (maxDepth), apart from omitted frames. */
-  private async read(options: SnapshotOptions, signal: AbortSignal): Promise<{ snapshot: PageSnapshot; renderTruncated: boolean }> {
+  private async readSnapshot(options: SnapshotOptions, signal: AbortSignal): Promise<{ snapshot: PageSnapshot; renderTruncated: boolean }> {
     const limits = snapshotLimits(options);
     const selected = options.ref !== undefined ? this.refs.get(options.ref) : undefined;
     if (options.ref !== undefined && !selected) throw new Error('stale_ref: take a new snapshot');
@@ -378,7 +630,7 @@ export class Page {
     }
     // Role matching needs the complete scope, not a readable digest: read up to the
     // documented maximum so large pages resolve instead of failing at the 50,000 default.
-    const { snapshot, renderTruncated } = await this.read({ frameId: query.frameId, maxChars: MAX_SNAPSHOT_CHARS }, signal);
+    const { snapshot, renderTruncated } = await this.readSnapshot({ frameId: query.frameId, maxChars: MAX_SNAPSHOT_CHARS }, signal);
     // Frames nothing can read or act in (denied cross-origin ads and trackers, frames not yet
     // committed) cannot hold a match, so uniqueness is judged over the readable content. A cut
     // render or any other omission (an unreadable allowed frame) still makes the scope incomplete.
@@ -400,7 +652,8 @@ export class Page {
   }
 
   /** Internal Locator entry point; selection never dispatches raw input. */
-  async perform(query: Query, operation: string, payload: string | number | undefined, options: ActionOptions = {}): Promise<ActionResult> {
+  async perform(query: Query, operation: string, payload: string | number | undefined, options: ActionOptions = {},
+    expected?: { origin: string; step: flows.Step; heal: boolean; healed: boolean }): Promise<ActionResult> {
     options = { ...options };
     let attempted = false;
     return this.run<ActionResult>(async signal => {
@@ -409,7 +662,22 @@ export class Page {
           (operation === 'select' && typeof payload !== 'string' && (!Number.isInteger(payload) || Number(payload) < 0 || Number(payload) >= 64))) {
         return { status: 'blocked', reason: 'invalid_action_payload', verified: null };
       }
-      const ref = await this.resolve(query, signal);
+      const ref = await this.resolve(query, signal).catch(error => {
+        if (!expected?.heal || query.kind !== 'css' || !expected.step.name ||
+            !message(error).includes('Strict locator: 0 matches')) throw error;
+        expected.healed = true;
+        const { role,name,context } = expected.step;
+        return this.resolve({ kind:'role',role,options:{ name,context } },signal);
+      });
+      const location = new URL(ref.frame.url);
+      if (this.recording && (this.recording.origin !== location.origin || this.recording.steps.length >= 100)) {
+        this.recordingFailure = 'recording_origin_or_step_limit';
+        return {status:'blocked', reason:this.recordingFailure, verified:null};
+      }
+      if (expected && (expected.origin !== location.origin || expected.step.path !== location.pathname ||
+          expected.step.role !== ref.role || expected.step.name !== ref.name)) {
+        return { status:'blocked', reason:'flow_target_changed', verified:null };
+      }
       await this.currentTarget(ref, signal);
       const { frames } = await this.framesInternal(signal);
       if (ref.frame.frameId !== frames[0]!.frameId) return { status: 'blocked', reason: 'frame_actions_unsupported', verified: null };
@@ -427,8 +695,8 @@ export class Page {
       }
       if (!candidate.operations.includes(operation)) return { status: 'blocked', reason: 'unsupported_action', verified: null };
       const action: InteractionAction = { targetId: candidate.id, operation };
-      let expected: string | undefined;
-      if (operation === 'type') { action.text = String(payload); expected = action.text; }
+      let expectedValue: string | undefined;
+      if (operation === 'type') { action.text = String(payload); expectedValue = action.text; }
       if (operation === 'press') action.key = String(payload);
       if (operation === 'select') {
         if (typeof payload === 'number') action.option = payload;
@@ -437,7 +705,7 @@ export class Page {
           if (matches.length !== 1) return { status: 'blocked', reason: 'ambiguous_or_missing_option', verified: null };
           action.option = matches[0];
         }
-        expected = candidate.options?.[action.option!];
+        expectedValue = candidate.options?.[action.option!];
       }
       attempted = true;
       const receipt = await this.guard.act({ scope: this.scope, observationId: seen.observationId, action }, { signal });
@@ -445,10 +713,10 @@ export class Page {
       if (receipt.status !== 'executed') return { ...receipt, verified: null };
       const result: ActionResult = { ...receipt, verified: null };
       try {
-        if (expected !== undefined) {
+        if (expectedValue !== undefined) {
           result.observation = await observe();
           // A native date or time control holds its own value format, which the guard reports as the expected value.
-          const want = (receipt as { expected?: string }).expected ?? expected;
+          const want = (receipt as { expected?: string }).expected ?? expectedValue;
           // A masked (sensitive) field cannot be read back: its entry is not verified either way.
           const shown = result.observation.candidates[0]?.value;
           result.verified = shown === '[masked]' ? null : result.observation.candidates.length === 1 && shown === want;
@@ -456,8 +724,18 @@ export class Page {
         result.snapshot = await this.snapshotInternal({}, signal);
         if (options.verify) result.verified = options.verify(result.snapshot) === true;
       } catch (error) { result.verificationError = message(error); }
+      const recording = this.recording;
+      if (recording && !this.recordingFailure &&
+          (operation === 'click' || operation === 'press' || operation === 'select' || operation === 'type')) {
+        recording.steps.push({
+          path:location.pathname, role:ref.role, name:ref.name, operation,
+          selector:query.kind === 'css' ? query.selector : undefined,
+          context:query.kind === 'role' ? query.options.context : undefined,
+          param:operation === 'click' ? undefined : 'step' + (recording.steps.length + 1)
+        });
+      }
       return result;
-    }, options).catch(error => ({ status: attempted ? 'outcome_unknown' : message(error).startsWith('stale_ref') ? 'stale' : 'blocked', reason: message(error), verified: null }));
+    }, options).catch((error): ActionResult => ({ status: attempted ? 'outcome_unknown' : message(error).startsWith('stale_ref') ? 'stale' : 'blocked', reason: message(error), verified: null })).then(diagnose);
   }
 
   observe(options: CallOptions & { maxElements?: number } = {}): Promise<InteractionObservation> {
@@ -478,7 +756,7 @@ export class Page {
         catch (error) { result.verificationError = message(error); }
       }
       return result;
-    }, options).catch(error => ({ status: attempted ? 'outcome_unknown' : 'blocked', reason: message(error), verified: null }));
+    }, options).catch((error): ActionResult => ({ status: attempted ? 'outcome_unknown' : 'blocked', reason: message(error), verified: null })).then(diagnose);
   }
   waitForChange(revision: string, options: CallOptions & { waitMs?: number } = {}) {
     return this.run(signal => this.guard.waitForChange({ scope: this.scope, revision, timeoutMs: options.waitMs ?? 5000 }, { signal }), options);
@@ -513,7 +791,7 @@ export class Page {
         catch (error) { result.verificationError = message(error); }
         return result;
       } finally { off(); signal.removeEventListener('abort', abort); }
-    }, options).catch(error => ({ status: dispatched ? 'outcome_unknown' : 'blocked', reason: message(error), verified: null }));
+    }, options).catch((error): ActionResult => ({ status: dispatched ? 'outcome_unknown' : 'blocked', reason: message(error), verified: null })).then(diagnose);
   }
 
   /** Explicit raw escape hatch. Invalidates observations; never used by Locator actions. */
@@ -529,6 +807,7 @@ export class Page {
   /** Release local handles/listeners and owned attachments, not the tab or Session. */
   dispose(): void {
     if (this.disposed) return;
+    this.requests = undefined; this.debugging = undefined; this.recording = undefined;
     this.lifetime.abort(new Error('Page disposed')); this.off(); this.guard.close(); this.refs.clear(); this.previous = undefined;
     const owned = [...this.childSessions.values(), ...(this.ownsAttachment ? [this.scope.sessionId] : [])];
     for (const sessionId of owned) {

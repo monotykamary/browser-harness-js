@@ -1,3 +1,4 @@
+import { deduplicate, type ReadOptions, type ReadResult } from './extraction.ts';
 import { Session, listPageTargets, type ConnectOptions } from './session.ts';
 import { Page, type PageOptions } from './page.ts';
 import { describeExtensions, labelExtension, type ExtensionDescription, type ExtensionInfo } from './extension-hub.ts';
@@ -73,6 +74,35 @@ export class Browser {
       if (targetId) await this.session._call('Target.closeTarget', { targetId }, { expectedGeneration: generation }).catch(() => {});
       throw error;
     } finally { this.pending--; }
+  }
+  async readUrls(urls: string[], options: BrowserPageOptions & ReadOptions & {
+    concurrency?: number; deduplicate?: boolean;
+  }) {
+    const { concurrency = 4, deduplicate: fold, ...read } = options;
+    if (!Number.isInteger(concurrency) || concurrency < 1 || concurrency > 16 || urls.length > 256) throw Error('invalid_limits');
+    const queue = urls.slice();
+    const allowedOrigins = [...options.allowedOrigins];
+    const { selector, nav, maxChars, scroll, timeoutMs, signal } = read;
+    const results: (ReadResult | { url: string; error: string })[] = [];
+    let index = 0;
+    const worker = async () => {
+      while (index < queue.length && !read.signal?.aborted) {
+        const i = index++, url = queue[i]!;
+        let page: Page | undefined;
+        try {
+          page = await this.open(url, { allowedOrigins, timeoutMs });
+          results[i] = await page.read({ selector, nav, maxChars, scroll, timeoutMs, signal });
+        } catch (error) {
+          results[i] = { url, error: String(error) };
+        } finally {
+          if (page) await page.close().catch(error => { results[i] = { url, error: 'close_failed: ' + String(error) }; });
+        }
+      }
+    };
+    await Promise.all(Array.from({ length: Math.min(queue.length, concurrency) }, worker));
+    read.signal?.throwIfAborted();
+    if (fold) deduplicate(results.filter((r): r is ReadResult => 'text' in r));
+    return results;
   }
   /** Dispose owned page wrappers and disconnect; does not close user tabs. */
   disconnect(): void {
